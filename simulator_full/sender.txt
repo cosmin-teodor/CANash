@@ -1,0 +1,123 @@
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/twai.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+
+static const char *TAG = "VAG_SENDER";
+
+#define CAN_TX_IO      4
+#define CAN_RX_IO      5
+
+// Funcție utilitară pentru reconstrucția rapidă a driverului în caz de Bus-Off
+void reinit_can_driver(const twai_general_config_t *g_cfg, const twai_timing_config_t *t_cfg, const twai_filter_config_t *f_cfg) {
+    ESP_LOGW(TAG, "Eroare detectată pe linie. Resetare hardware periferic TWAI...");
+    twai_stop();
+    twai_driver_uninstall();
+    twai_driver_install(g_cfg, t_cfg, f_cfg);
+    gpio_set_pull_mode((gpio_num_t)CAN_RX_IO, GPIO_PULLUP_ONLY);
+    twai_start();
+}
+
+void app_main(void)
+{
+    // 1. CONFIGURAREA PROTOCOLULUI (Setat pe NO_ACK pentru rulare fără nod obligatoriu pe masă)
+    twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_IO, CAN_RX_IO, TWAI_MODE_NO_ACK);
+    twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS(); // Viteza standard VAG Powertrain
+    twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+
+    ESP_ERROR_CHECK(twai_driver_install(&g_config, &t_config, &f_config));
+    gpio_set_pull_mode((gpio_num_t)CAN_RX_IO, GPIO_PULLUP_ONLY);
+    ESP_ERROR_CHECK(twai_start());
+
+    ESP_LOGI(TAG, "Simulator VAG Multi-ID pornit la viteză de 500 kbps.");
+
+    // Variables pentru simularea dinamică a senzorilor
+    uint16_t current_rpm = 850;
+    float current_speed = 0.0;
+    float current_boost = 1.0; // Presiune absolută (bar)
+    float coolant_temp = 20.0;
+    float oil_temp = 20.0;
+    uint8_t fuel_liters = 55;
+    bool clutch_pressed = false;
+    bool brake_pressed = false;
+
+    while (1) {
+        // --- SIMULARE VALORI DINAMICE ---
+        current_rpm += 25;
+        current_speed += 0.5;
+        current_boost += 0.01;
+        
+        if (current_rpm > 3500) {
+            current_rpm = 850;
+            current_speed = 0.0;
+            current_boost = 1.0;
+            clutch_pressed = !clutch_pressed; // Schimbă starea la fiecare ciclu complet
+        }
+        
+        if (current_rpm > 2000) {
+            coolant_temp = 90.0; // Motorul s-a încălzit
+            oil_temp = 88.0;
+            fuel_liters = 52;
+        }
+
+        // ==========================================
+        // PACKET 1: 0x280 - Engine Data (RPM, Accel, Pedals)
+        // ==========================================
+        twai_message_t msg_280 = {.identifier = 0x280, .data_length_code = 8};
+        if (clutch_pressed) msg_280.data[0] |= (1 << 0);
+        if (brake_pressed)  msg_280.data[0] |= (1 << 2);
+        msg_280.data[1] = (uint8_t)(35.0 / 0.4); // Apăsare pedală accelerare simulată la 35%
+        uint16_t vag_rpm = current_rpm * 4;
+        msg_280.data[2] = (uint8_t)(vag_rpm & 0xFF);
+        msg_280.data[3] = (uint8_t)((vag_rpm >> 8) & 0xFF);
+        
+        // ==========================================
+        // PACKET 2: 0x1A0 - ABS Speed (Raw Vehicle Speed)
+        // ==========================================
+        twai_message_t msg_1A0 = {.identifier = 0x1A0, .data_length_code = 8};
+        uint16_t vag_speed = (uint16_t)(current_speed * 100.0);
+        msg_1A0.data[2] = (uint8_t)(vag_speed & 0xFF);
+        msg_1A0.data[3] = (uint8_t)((vag_speed >> 8) & 0xFF);
+
+        // ==========================================
+        // PACKET 3: 0x288 - Coolant Temperature
+        // ==========================================
+        twai_message_t msg_288 = {.identifier = 0x288, .data_length_code = 8};
+        msg_288.data[1] = (uint8_t)((coolant_temp + 48.0) / 0.75);
+
+        // ==========================================
+        // PACKET 4: 0x320 - Dashboard Data (Fuel Level)
+        // ==========================================
+        twai_message_t msg_320 = {.identifier = 0x320, .data_length_code = 8};
+        msg_320.data[2] = fuel_liters; // Valoare directă în litri pe platforma PQ35
+
+        // ==========================================
+        // PACKET 5: 0x588 - Turbo Boost & Oil Temp
+        // ==========================================
+        twai_message_t msg_588 = {.identifier = 0x588, .data_length_code = 8};
+        msg_588.data[4] = (uint8_t)(current_boost / 0.01); // 1 unitate = 0.01 bar absolut
+        msg_588.data[7] = (uint8_t)(oil_temp + 60.0);       // Offset de -60 grade
+
+        // --- TRANSMISIE CICLICĂ CU STRATEGIE ANTI-BLOCARE ---
+        if (twai_transmit(&msg_280, pdMS_TO_TICKS(5)) != ESP_OK) { reinit_can_driver(&g_config, &t_config, &f_config); continue; }
+        vTaskDelay(pdMS_TO_TICKS(5)); // Mică pauză inter-pachet pentru a nu satura bufferul transceiverului
+        
+        if (twai_transmit(&msg_1A0, pdMS_TO_TICKS(5)) != ESP_OK) { reinit_can_driver(&g_config, &t_config, &f_config); continue; }
+        vTaskDelay(pdMS_TO_TICKS(5));
+        
+        if (twai_transmit(&msg_288, pdMS_TO_TICKS(5)) != ESP_OK) { reinit_can_driver(&g_config, &t_config, &f_config); continue; }
+        vTaskDelay(pdMS_TO_TICKS(5));
+        
+        if (twai_transmit(&msg_320, pdMS_TO_TICKS(5)) != ESP_OK) { reinit_can_driver(&g_config, &t_config, &f_config); continue; }
+        vTaskDelay(pdMS_TO_TICKS(5));
+        
+        if (twai_transmit(&msg_588, pdMS_TO_TICKS(5)) != ESP_OK) { reinit_can_driver(&g_config, &t_config, &f_config); continue; }
+
+        ESP_LOGI(TAG, "Secvență completă telemetrie trimisă (RPM: %d, Viteză: %.1f)", current_rpm, current_speed);
+        
+        // Pachetul principal rulează la 20ms ritm general auto
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}

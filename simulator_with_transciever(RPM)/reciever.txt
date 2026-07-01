@@ -1,0 +1,61 @@
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/twai.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+
+static const char *TAG = "RECEIVER_OK";
+
+#define CAN_TX_IO      4
+#define CAN_RX_IO      5
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Pornire Receiver pe pinii 4 si 5...");
+
+    // LISTEN_ONLY pentru a nu perturba magistrala, acceptam toate ID-urile
+    twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_IO, CAN_RX_IO, TWAI_MODE_LISTEN_ONLY);
+    twai_timing_config_t t_config = TWAI_TIMING_CONFIG_125KBITS();
+    twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+
+    ESP_ERROR_CHECK(twai_driver_install(&g_config, &t_config, &f_config));
+    gpio_set_pull_mode((gpio_num_t)CAN_RX_IO, GPIO_PULLUP_ONLY);
+    ESP_ERROR_CHECK(twai_start());
+
+    ESP_LOGI(TAG, "Receiver activ. Asteptam pachete de la Simulator (0x280)...");
+
+    while (1)
+    {
+        twai_message_t rx_msg;
+        // Asteptam un pachet timp de 100ms (portile sunt deschise)
+        esp_err_t err = twai_receive(&rx_msg, pdMS_TO_TICKS(100));
+
+        if (err == ESP_OK) {
+            // Daca am prins pachetul 0x280 (RPM din grupul VAG)
+            if (rx_msg.identifier == 0x280) {
+                uint16_t vag_value = (rx_msg.data[3] << 8) | rx_msg.data[2];
+                uint16_t real_rpm = vag_value / 4;
+                ESP_LOGI(TAG, "[CUPDAT] RPM Motor Interceptat: %d", real_rpm);
+            } else {
+                ESP_LOGI(TAG, "Pachet interceptat cu alt ID: 0x%lX", rx_msg.identifier);
+            }
+        } else if (err == ESP_ERR_TIMEOUT) {
+            // Multmetrul tau arata 2.7V, deci semnalul e pe pin. Daca da timeout, 
+            // inseamna ca driverul TWAI intern e blocat sau desincronizat.
+            ESP_LOGW(TAG, "Semnal prezent pe pin, dar desincronizat. Fortam autoreset Receiver...");
+            
+            twai_stop();
+            twai_driver_uninstall();
+            
+            twai_driver_install(&g_config, &t_config, &f_config);
+            gpio_set_pull_mode((gpio_num_t)CAN_RX_IO, GPIO_PULLUP_ONLY);
+            twai_start();
+        } else {
+            ESP_LOGE(TAG, "Eroare critica driver: %s", esp_err_to_name(err));
+        }
+
+        // Delay extrem de mic pentru a lasa procesorul sa proceseze cozile rapide
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}

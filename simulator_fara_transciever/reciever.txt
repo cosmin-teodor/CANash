@@ -1,0 +1,43 @@
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/twai.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+
+static const char *TAG = "RECEIVER_OK";
+
+#define CAN_TX_IO      4
+#define CAN_RX_IO      5
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Pornire Receiver pe pinii 4 si 5...");
+
+    // Forțăm pinul 5 să fie complet liber și tras în High înainte de pornire
+    gpio_reset_pin((gpio_num_t)CAN_RX_IO);
+    gpio_set_direction((gpio_num_t)CAN_RX_IO, GPIO_MODE_INPUT);
+    gpio_set_pull_mode((gpio_num_t)CAN_RX_IO, GPIO_PULLUP_ONLY);
+
+    twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_IO, CAN_RX_IO, TWAI_MODE_LISTEN_ONLY);
+    twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
+    twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+
+    ESP_ERROR_CHECK(twai_driver_install(&g_config, &t_config, &f_config));
+    ESP_ERROR_CHECK(twai_start());
+
+    while (1)
+    {
+        twai_message_t rx_msg;
+        // Citim cu un timeout mic, nu mai blocăm procesorul la infinit
+        esp_err_t err = twai_receive(&rx_msg, pdMS_TO_TICKS(100));
+
+        if (err == ESP_OK) {
+            if (rx_msg.identifier == 0x280) {
+                uint16_t vag_raw = (rx_msg.data[3] << 8) | rx_msg.data[2];
+                ESP_LOGI(TAG, "[RX SUCCESS] RPM Interceptat: %d", vag_raw / 4);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(10)); // Lasă procesorul să respire
+    }
+}

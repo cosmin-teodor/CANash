@@ -1,0 +1,98 @@
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/twai.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+
+static const char *TAG = "VAG_RECEIVER";
+
+#define CAN_TX_IO      4
+#define CAN_RX_IO      5
+
+void app_main(void)
+{
+    // 1. CONFIGURARE LISTEN_ONLY (Garantează siguranța totală pe mașină, nod complet invizibil electric)
+    twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_IO, CAN_RX_IO, TWAI_MODE_LISTEN_ONLY);
+    twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
+    twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+
+    ESP_ERROR_CHECK(twai_driver_install(&g_config, &t_config, &f_config));
+    gpio_set_pull_mode((gpio_num_t)CAN_RX_IO, GPIO_PULLUP_ONLY);
+    ESP_ERROR_CHECK(twai_start());
+
+    ESP_LOGI(TAG, "Sniffer VAG pornit. Filtre deschise, ascultăm magistrala...");
+
+    while (1) {
+        twai_message_t rx_msg;
+        // Așteptăm un pachet cu un timeout generos de 200ms
+        esp_err_t err = twai_receive(&rx_msg, pdMS_TO_TICKS(200));
+
+        if (err == ESP_OK) {
+            // METODĂ STRUCTURATĂ: Demultiplexarea pachetelor pe baza ID-ului unic CAN
+            switch (rx_msg.identifier) {
+                
+                case 0x280: { // ENGINE DATA
+                    bool clutch = (rx_msg.data[0] & (1 << 0)) ? true : false;
+                    bool brake  = (rx_msg.data[0] & (1 << 2)) ? true : false;
+                    float throttle = rx_msg.data[1] * 0.4;
+                    uint16_t rpm_raw = (rx_msg.data[3] << 8) | rx_msg.data[2];
+                    uint16_t rpm_real = rpm_raw / 4;
+                    
+                    ESP_LOGI(TAG, "[0x280] RPM: %d | Accel: %.1f%% | Ambreiaj: %s | Frână: %s", 
+                             rpm_real, throttle, clutch ? "APĂSAT" : "LIBER", brake ? "APĂSAT" : "LIBER");
+                    break;
+                }
+
+                case 0x1A0: { // ABS SPEED
+                    uint16_t speed_raw = (rx_msg.data[3] << 8) | rx_msg.data[2];
+                    float speed_real = speed_raw / 100.0;
+                    
+                    ESP_LOGI(TAG, "[0x1A0] Viteză ABS Reală: %.2f km/h", speed_real);
+                    break;
+                }
+
+                case 0x288: { // COOLANT TEMPERATURE
+                    float coolant = (rx_msg.data[1] * 0.75) - 48.0;
+                    
+                    ESP_LOGI(TAG, "[0x288] Temperatură Antigel: %.1f °C", coolant);
+                    break;
+                }
+
+                case 0x320: { // DASHBOARD DATA
+                    uint8_t fuel = rx_msg.data[2];
+                    
+                    ESP_LOGI(TAG, "[0x320] Nivel Combustibil: %d Litri", fuel);
+                    break;
+                }
+
+                case 0x588: { // THERMAL & BOOST MANAGEMENT
+                    float abs_pressure = rx_msg.data[4] * 0.01;
+                    float relative_boost = abs_pressure - 1.0; // Scădem presiunea atmosferică ideală
+                    float oil_temp = rx_msg.data[7] - 60.0;
+                    
+                    ESP_LOGI(TAG, "[0x588] Presiune Turbo: %.2f bar (Abs: %.2f) | Temp Ulei: %.1f °C", 
+                             relative_boost, abs_pressure, oil_temp);
+                    break;
+                }
+
+                default:
+                    // Ignorăm alte ID-uri care pot circula pe magistrala extinsă a mașinii
+                    break;
+            }
+        } 
+        else if (err == ESP_ERR_TIMEOUT) {
+            // Strategie software de siguranță: dacă magistrala tace 200ms, resetăm bufferul intern pentru a preveni desincronizările hardware
+            twai_stop();
+            twai_driver_uninstall();
+            twai_driver_install(&g_config, &t_config, &f_config);
+            gpio_set_pull_mode((gpio_num_t)CAN_RX_IO, GPIO_PULLUP_ONLY);
+            twai_start();
+        } else {
+            ESP_LOGE(TAG, "Eroare critică driver recepție: %s", esp_err_to_name(err));
+        }
+
+        // Execuție rapidă pentru a preveni umplerea cozii FIFO hardware a ESP32
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
