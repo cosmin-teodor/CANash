@@ -1,0 +1,8 @@
+byte 0:
+	bit 3: brake 1(pressed)/0(released)
+byte 1:
+	SPEED - LSB
+byte 2:
+	SPEED - MSB	real_val = ((byte_3x256)+byte_2)/100 or /125
+byte 7:
+	0x0 - 0xF Rolling counter and checksum to ensure the engine ECU receives fresh and uncorrupted braking data.

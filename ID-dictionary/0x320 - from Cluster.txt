@@ -1,0 +1,4 @@
+byte 2:
+	0x00 - 0xFF -(l) Represents the raw fuel volume inside the tank
+byte 3 & 4: vehicle speed(unadjusted)
+byte 5 & 6: vehicle speed(adjusted for Dashboard)

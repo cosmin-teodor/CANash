@@ -1,0 +1,2 @@
+byte 1: 0x00 - 0xFF Raw coolant temp
+	real_val = HEX_val x 0.75 - 48(C)

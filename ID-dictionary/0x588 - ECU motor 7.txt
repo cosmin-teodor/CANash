@@ -1,0 +1,7 @@
+byte 4: MAP(manifold absolute pressure)
+	0x00 - 0xFF - Represents the Absolute Pressure inside the intake 	manifold.
+	Resolution: 1 HEX Unit = 0.01 bar (Absolute).Boost Calculation 	Boost [bar] = Byte 4 x 0.01 - Atmospheric Pressure
+	Example: If Byte 4 reads 0xD2 (210 in decimal), the absolute 	pressure is 210 x 0.01 = 2.1 bar. 
+	Subtracting the standard atmospheric pressure the real turbo boost 	is 1.1 bar (relative).
+byte 7: 0x00 - 0xFF Taw oil temperature sensor
+	real_val = HEX_val - 60(in C)
